@@ -1,0 +1,5 @@
+﻿strategy,average_reward,win_rate,lose_rate,tie_rate,blackjack_rate,burst_rate,surrender_rate,reward_std
+ClassicalStrategy,1.51,0.4365,0.4818,0.0817,0.0503,0.1528,0.0285,110.31871962636261
+MC Player,-10.865,0.3108,0.6353,0.0539,0.0489,0.0333,0.3751,98.65192230767732
+Q-learning Player,-5.48,0.3842,0.5356,0.0802,0.0477,0.1121,0.1493,97.0719815394741
+SARSA Player,-5.47,0.3784,0.5468,0.0748,0.0474,0.1021,0.1854,95.56452846113979

@@ -1,0 +1,303 @@
+%% 说明：请使用 XeLaTeX 编译
+\documentclass[a4paper,10pt]{article}
+
+\usepackage[text={168mm,248mm},centering]{geometry}
+\usepackage[UTF8]{ctex}
+\usepackage{fancyhdr}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{xcolor}
+\usepackage{epstopdf}
+\usepackage{enumitem}
+
+\pagestyle{fancy}
+\lhead{\small \it 2025年度《强化学习》课程报告}
+\chead{}
+\rhead{\small \thepage}
+\lfoot{}
+\cfoot{}
+\rfoot{}
+\renewcommand\headrulewidth{0.5pt}
+
+\captionsetup{font=small}
+\linespread{0.96}
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+\setlist[itemize]{nosep,leftmargin=1.8em}
+\setlist[enumerate]{nosep,leftmargin=2.1em}
+\algrenewcommand\algorithmicrequire{\textbf{Input:}}
+\algrenewcommand\algorithmicensure{\textbf{Output:}}
+
+\begin{document}
+
+\centerline{\Large\bf 基于强化学习的21点博弈策略研究}
+\vspace{4mm}
+\centerline{BlackJack 项目实验报告}
+
+\section*{摘要}
+本文基于给定 BlackJack 框架，实现了 Monte Carlo Control、Q-learning 与 SARSA 三种表格型强化学习算法，并在状态中引入基于剩余高牌比例的离散计牌特征。实验采用 $100000$ 局训练与 $10000$ 局测试，对比 ClassicalStrategy 和三种强化学习策略。结果表明：ClassicalStrategy 仍然最好；Q-learning 与 SARSA 的平均收益分别为 $-5.48$ 和 $-5.47$，明显优于 Monte Carlo 的 $-10.865$；加入剩余牌信息后，Q-learning 相比旧四维状态版本从 $-6.43$ 提升到 $-5.48$，说明牌靴结构信息具有一定价值，但当前状态抽象和样本规模仍不足以超过成熟的人工基本策略。
+
+{\color{black!50}\noindent\rule{\textwidth}{0.5pt}}
+
+\section{问题建模}
+
+\subsection{Blackjack问题描述}
+21 点是一个典型的随机序贯决策问题。玩家目标是在不爆牌的前提下，使自己的最终牌型优于庄家，或者在庄家爆牌时直接获胜。项目中的庄家规则固定：点数小于 $17$ 必须补牌，达到或超过 $17$ 时停牌。玩家则可以根据局面选择 \textbf{Double}、\textbf{Surrender}、\textbf{Hit}、\textbf{Stand} 等动作，其中 BlackJack 对应初始牌型 $A+10/J/Q/K$，Bust 表示点数超过 $21$。由于补牌结果随机、庄家暗牌不可见且动作后果具有累积性，玩家必须在不确定环境中持续做决策。
+
+\subsection{强化学习建模思路}
+将牌局抽象为强化学习系统后，环境（Environment）由发牌机制、庄家策略和收益结算规则组成；智能体（Agent）是玩家策略本身；状态（State）刻画玩家手牌、庄家明牌和牌靴结构；动作（Action）对应下注和两阶段行动；奖励（Reward）使用单局结束后的真实收益。由于每一局 Blackjack 都有明确起点、转移链条和终止条件，因此可以自然看作一个 episode，并进一步建模为 MDP。
+
+\subsection{MDP形式化定义}
+记该问题对应的马尔可夫决策过程为
+\begin{equation}
+\mathcal{M} = \langle \mathcal{S}, \mathcal{A}, \mathcal{P}, \mathcal{R}, \pi \rangle .
+\end{equation}
+其中
+\begin{align}
+\mathcal{S} &= \{(p,u,d,g,h)\}, \\
+\mathcal{A}(s) &=
+\begin{cases}
+\{\text{Continue}, \text{Double}, \text{Surrender}\}, & g=0,\\
+\{\text{Hit}, \text{Stand}\}, & g=1,
+\end{cases} \\
+\mathcal{P}(s'|s,a) &= \Pr(S_{t+1}=s' \mid S_t=s, A_t=a), \\
+\mathcal{R}(s,a,s') &= \mathbb{E}[R_{t+1} \mid S_t=s, A_t=a, S_{t+1}=s'], \\
+\pi(a|s) &= \Pr(A_t=a \mid S_t=s).
+\end{align}
+这里 $p$ 表示玩家当前点数，$u$ 表示是否存在可作为 $11$ 的 A，$d$ 表示庄家明牌，$g$ 表示决策阶段，$h$ 表示高牌比例分桶。该形式化定义说明：强化学习任务的核心是学习一个策略 $\pi$，使玩家在给定状态下选择的动作能够最大化最终收益。
+
+\subsection{状态设计}
+结合实际代码，状态定义为
+\begin{equation}
+state=(player\_points,\ usable\_ace,\ dealer\_upcard,\ stage,\ high\_card\_bin).
+\end{equation}
+各分量含义如下：
+\begin{itemize}
+    \item \textbf{player\_points}：当前手牌的最佳有效点数。
+    \item \textbf{usable\_ace}：是否存在可作 $11$ 的 A，用于区分软牌和硬牌。
+    \item \textbf{dealer\_upcard}：庄家明牌点数，是外部局面信息的核心。
+    \item \textbf{stage}：$0$ 表示首次行动阶段，$1$ 表示后续行动阶段。
+    \item \textbf{high\_card\_bin}：将剩余牌靴中高牌（$10/J/Q/K/A$）比例离散为 \texttt{low/mid/high} 三档。
+\end{itemize}
+加入 \texttt{high\_card\_bin} 的原因在于：相同的玩家点数和庄家明牌，在不同牌靴结构下并不完全等价。高牌比例偏高时，继续要牌更容易爆牌；高牌比例偏低时，补到小牌的概率更高。因此，剩余牌信息为动作选择提供了额外依据。虽然这里只采用三段离散化，但它已经能够验证“牌靴结构信息是否能提升策略质量”这一关键问题。
+
+\subsection{动作设计}
+完整游戏过程包含三个决策阶段：
+\begin{enumerate}
+    \item \textbf{下注阶段}：返回整数下注额，范围为 $[1,\text{当前筹码}]$。本实验固定使用 ClassicalStrategy 的下注规则 $\min(100,\text{chips})$。
+    \item \textbf{首次行动阶段}：动作集合为 $\{\text{Continue},\text{Double},\text{Surrender}\}$。
+    \item \textbf{后续行动阶段}：动作集合为 $\{\text{Hit},\text{Stand}\}$。
+\end{enumerate}
+这种分阶段动作设计与原始游戏规则严格一致，也便于表格型算法在不同阶段维护不同维度的动作价值。
+
+\subsection{奖励函数设计}
+实验采用真实收益作为奖励函数：
+\begin{equation}
+reward = final\_chips - initial\_chips .
+\end{equation}
+该设计与玩家真实目标完全一致，即直接最大化最终收益，而不是优化某个代理指标。同时，它能够自然覆盖赢牌、输牌、BlackJack 奖励和投降损失等情形，因此非常适合作为强化学习的优化目标。
+
+\section{算法设计}
+
+\subsection{Monte Carlo Control}
+Monte Carlo Control 的思想是：完整采样一局后，再依据整局回报更新状态动作价值。本文采用 First-Visit Monte Carlo。设从时刻 $t$ 开始到终局的回报为
+\begin{equation}
+G_t = \sum_{k=t+1}^{T}\gamma^{k-t-1}R_k ,
+\end{equation}
+则动作价值通过样本均值估计：
+\begin{equation}
+Q(s,a) \leftarrow \frac{1}{N(s,a)} \sum_{i=1}^{N(s,a)} G^{(i)}(s,a).
+\end{equation}
+其优点是实现简单、估计无偏；缺点是必须等整局结束后才能更新，且回报方差较大。
+
+\begin{algorithm}[H]
+\caption{Monte Carlo Control}
+\footnotesize
+\begin{algorithmic}[1]
+\Require Episodes $N$, exploration rate $\epsilon$
+\Ensure Action-value table $Q$
+\State Initialize $Q(s,a)$ arbitrarily
+\For{$episode = 1$ to $N$}
+    \State Generate one full episode by $\epsilon$-greedy policy
+    \State Compute backward returns $G_t$
+    \State Update each first-visit $(s_t,a_t)$ by sample mean of returns
+    \State Improve policy by $\epsilon$-greedy w.r.t. $Q$
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Q-learning}
+Q-learning 是 off-policy 的时序差分方法，不需要等待整局结束，而是在每一步交互后立即更新：
+\begin{equation}
+Q(s_t,a_t) \leftarrow Q(s_t,a_t) + \alpha \left[r_{t+1} + \gamma \max_{a'}Q(s_{t+1},a') - Q(s_t,a_t)\right].
+\end{equation}
+它使用下一状态的贪心价值作为更新目标，优点是样本利用率高、收敛通常快于 Monte Carlo；缺点是对学习率和探索率更敏感。
+
+\begin{algorithm}[H]
+\caption{Q-learning}
+\footnotesize
+\begin{algorithmic}[1]
+\Require Episodes $N$, learning rate $\alpha$, discount factor $\gamma$
+\Ensure Action-value table $Q$
+\State Initialize $Q(s,a)$ arbitrarily
+\For{$episode = 1$ to $N$}
+    \State Reset environment and observe state $s$
+    \While{$s$ is not terminal}
+        \State Choose $a$ by $\epsilon$-greedy on $Q(s,\cdot)$
+        \State Execute $a$, observe $r$ and $s'$
+        \State $Q(s,a) \gets Q(s,a) + \alpha[r + \gamma \max_{a'}Q(s',a') - Q(s,a)]$
+        \State $s \gets s'$
+    \EndWhile
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{SARSA}
+SARSA 是 on-policy 的时序差分方法，其更新目标使用下一时刻按当前行为策略实际选择的动作：
+\begin{equation}
+Q(s_t,a_t) \leftarrow Q(s_t,a_t) + \alpha \left[r_{t+1} + \gamma Q(s_{t+1},a_{t+1}) - Q(s_t,a_t)\right].
+\end{equation}
+因此 SARSA 更贴近当前执行策略本身，通常更稳健、更保守，但最终收益有时会略低于更激进的 off-policy 方法。
+
+\begin{algorithm}[H]
+\caption{SARSA}
+\footnotesize
+\begin{algorithmic}[1]
+\Require Episodes $N$, learning rate $\alpha$, discount factor $\gamma$
+\Ensure Action-value table $Q$
+\State Initialize $Q(s,a)$ arbitrarily
+\For{$episode = 1$ to $N$}
+    \State Reset environment, observe $s$, choose $a$ by $\epsilon$-greedy
+    \While{$s$ is not terminal}
+        \State Execute $a$, observe $r$ and $s'$
+        \State Choose $a'$ by $\epsilon$-greedy on $Q(s',\cdot)$ if $s'$ is nonterminal
+        \State $Q(s,a) \gets Q(s,a) + \alpha[r + \gamma Q(s',a') - Q(s,a)]$
+        \State $s \gets s'$, $a \gets a'$
+    \EndWhile
+\EndFor
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{算法比较}
+\begin{table}[H]
+\centering
+\caption{三种强化学习算法比较}
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{1.8cm} p{1.6cm} p{2.7cm} p{3.0cm} p{3.0cm}}
+\toprule
+算法 & 类型 & 更新方式 & 优点 & 缺点 \\
+\midrule
+Monte Carlo & 回合式 & 完整回报更新 & 简单、无偏、易解释 & 方差大、样本利用率低、收敛慢 \\
+Q-learning & Off-policy & 使用 $\max_{a'}Q(s',a')$ & 样本效率高、通常收敛更快 & 参数敏感、可能震荡 \\
+SARSA & On-policy & 使用实际行为动作 $Q(s',a')$ & 更新稳定、风险偏好更保守 & 收益上界可能略低 \\
+\bottomrule
+\end{tabular}
+\end{table}
+三者的核心差异在于更新目标：MC 使用完整回报，Q-learning 使用贪心目标，SARSA 使用行为策略目标。这一差异直接决定了它们在收敛速度、样本效率与风险偏好上的不同表现。
+
+\section{实验分析}
+
+\subsection{实验设置}
+实验使用项目中已经生成的最终结果，不修改代码和结果。核心参数如表~\ref{tab:setting} 所示。
+
+\begin{table}[H]
+\centering
+\caption{实验参数设置}
+\label{tab:setting}
+\small
+\begin{tabular}{ll}
+\toprule
+项目 & 设置 \\
+\midrule
+训练局数 & $100000$ \\
+测试局数 & $10000$ \\
+随机种子 & $42$ \\
+牌靴设置 & $6$ 副牌，余牌数不高于 $60$ 时洗牌 \\
+初始筹码 & $1000$ \\
+默认下注 & $100$ \\
+状态设计 & $(player\_points, usable\_ace, dealer\_upcard, stage, high\_card\_bin)$ \\
+Monte Carlo 参数 & $\gamma=1.0,\ \epsilon=0.1$ \\
+Q-learning 参数 & $\alpha=0.05,\ \gamma=1.0,\ \epsilon:0.2\rightarrow0.02$ \\
+SARSA 参数 & $\alpha=0.05,\ \gamma=1.0,\ \epsilon:0.2\rightarrow0.02$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{实验结果展示}
+图~\ref{fig:vis} 展示了训练曲线与平均收益柱状图。可以看到 Monte Carlo 波动更大，而 Q-learning 与 SARSA 在中后期进入相对稳定区间。依据最终测试结果，按平均收益从高到低排序后的策略表现如表~\ref{tab:result} 所示。
+
+\begin{figure}[H]
+\centering
+\begin{minipage}[t]{0.57\textwidth}
+\centering
+\includegraphics[width=\textwidth]{reward_curve.png}
+
+\small (a) 训练收益曲线
+\end{minipage}\hfill
+\begin{minipage}[t]{0.39\textwidth}
+\centering
+\includegraphics[width=\textwidth]{algorithm_reward_bar.png}
+
+\small (b) 平均收益柱状图
+\end{minipage}
+\caption{实验结果可视化}
+\label{fig:vis}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\caption{不同策略测试结果对比（按平均收益排序）}
+\label{tab:result}
+\small
+\begin{tabular}{lcccccc}
+\toprule
+策略 & 平均收益 & 胜率 & 负率 & 爆牌率 & 投降率 & 收益标准差 \\
+\midrule
+ClassicalStrategy & 1.5100 & 0.4365 & 0.4818 & 0.1528 & 0.0285 & 110.3187 \\
+SARSA Player & -5.4700 & 0.3784 & 0.5468 & 0.1021 & 0.1854 & 95.5645 \\
+Q-learning Player & -5.4800 & 0.3842 & 0.5356 & 0.1121 & 0.1493 & 97.0720 \\
+MC Player & -10.8650 & 0.3108 & 0.6353 & 0.0333 & 0.3751 & 98.6519 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{结果分析}
+本节重点讨论实验结果背后的原因。
+
+\subsubsection{为什么 ClassicalStrategy 表现最好}
+ClassicalStrategy 的平均收益为 $1.51$，是四种策略中唯一保持正收益的方法。原因在于，21 点基本策略本身已经是大量概率分析支持下的成熟规则，在不考虑更复杂计牌与下注优化的前提下，它几乎就是该信息条件下的强基线。相比之下，当前强化学习策略仍受状态离散化、训练样本和探索噪声的限制，因此难以在现阶段超越人工先验。
+
+\subsubsection{为什么 Q-learning 和 SARSA 明显优于 MC}
+Monte Carlo 的平均收益为 $-10.865$，而 Q-learning 与 SARSA 分别为 $-5.48$ 和 $-5.47$。首先，\textbf{TD 学习的样本利用率更高}：MC 必须等整局结束后才能更新，而 TD 方法可以在每一步之后立即调整价值估计。其次，MC 使用完整回报，方差更大；Q-learning 与 SARSA 通过一步 bootstrap 缓解了高方差问题，因此在相同训练局数下更容易收敛到可用策略。
+
+\subsubsection{为什么 Q-learning 与 SARSA 几乎相同}
+Q-learning 与 SARSA 的平均收益只差 $0.01$，说明在当前状态设计和探索设置下，两者学到的行为非常接近。Blackjack 的动作空间很小，很多状态本身已有明确的优劣选择，因此 on-policy 与 off-policy 的差异没有被放大。从波动性看，SARSA 的收益标准差为 $95.56$，略低于 Q-learning 的 $97.07$，与其更保守的更新特性一致。
+
+\subsubsection{为什么加入 high\_card\_bin 后 Q-learning 有所提升}
+上一版本四维状态下，Q-learning 的平均收益为 $-6.43$；当前五维状态下提升到 $-5.48$，增幅约为 $0.95$。这说明剩余牌靴信息确实具有价值。高牌比例偏高时，继续要牌更容易爆牌；高牌比例偏低时，继续要牌的风险相对减小。因此，同样的手牌点数和庄家明牌，在不同牌靴结构下应允许不同动作偏好。虽然这里只有三档离散化，但已经足以帮助 Q-learning 修正一部分静态状态无法区分的局面。
+
+\subsubsection{为什么 RL 仍未超过 ClassicalStrategy}
+尽管加入了计牌特征并增加了 SARSA，强化学习策略仍未超过 ClassicalStrategy，主要原因有四点：
+\begin{enumerate}
+    \item \textbf{状态离散化仍较粗}：\texttt{high\_card\_bin} 只有三档，难以表达更细的牌靴结构。
+    \item \textbf{状态空间变大}：从四维扩展到五维后，每个状态动作对得到的访问次数减少。
+    \item \textbf{训练样本仍有限}：$100000$ 局对五维高噪声任务而言仍然偏紧。
+    \item \textbf{基本策略已接近最优}：在不联合优化下注的前提下，要明显超过成熟基本策略本就困难。
+\end{enumerate}
+综合来看，本实验验证了两点：第一，TD 方法在该任务上明显优于 Monte Carlo；第二，剩余牌信息对学习有帮助，但当前状态设计与样本规模仍不足以让强化学习超越高质量人工策略。
+
+\section{总结与展望}
+本文完成了 Blackjack 问题的 MDP 建模，并实现了 Monte Carlo、Q-learning 与 SARSA 三种强化学习方法。实验结果表明：TD 方法明显优于 MC，其中 Q-learning 与 SARSA 展现出更强的学习能力；加入 \texttt{high\_card\_bin} 后，Q-learning 相比旧版本获得小幅收益提升，说明剩余牌信息确实具有一定价值。
+
+未来可以从以下方向继续改进：一是延长训练时间，提高五维状态下各状态动作对的访问次数；二是设计更精细的计牌特征，例如真实计数和低牌富集程度；三是尝试 SARSA($\lambda$) 等资格迹方法；四是进一步探索 DQN、Double DQN 与 Policy Gradient 等函数逼近方法，以处理更复杂的状态表示。
+
+\end{document}
